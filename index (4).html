@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ликвидность BTC</title>
+<style>
+body{margin:0;padding:16px;background:#0e1116;color:#e6e6e6;font:14px system-ui,sans-serif}
+h1{font-size:18px;margin:0}h2{font-size:15px;margin:20px 0 8px}
+#price{font-size:34px;font-weight:700;margin:6px 0}
+.muted{color:#8b949e;font-size:12px}
+select{background:#1b2028;color:#e6e6e6;border:1px solid #333;border-radius:8px;padding:8px;margin:8px 8px 0 0}
+.row{position:relative;display:flex;justify-content:space-between;padding:7px 8px;margin:3px 0;border-radius:6px;overflow:hidden;background:#161b22}
+.bar{position:absolute;left:0;top:0;bottom:0;opacity:.28}
+.row span{position:relative}
+.ask .bar{background:#f85149}.bid .bar{background:#3fb950}
+.now{text-align:center;padding:8px;border:1px dashed #d29922;border-radius:6px;color:#d29922;margin:8px 0}
+canvas{width:100%;height:340px;background:#161b22;border-radius:8px;margin-top:8px}
+input{background:#1b2028;color:#e6e6e6;border:1px solid #333;border-radius:8px;padding:8px;width:100%;box-sizing:border-box}
+label{display:block;margin-top:8px}button{background:#238636;color:#fff;border:0;border-radius:8px;padding:9px;margin-top:8px}
+#alert{margin-top:8px;color:#d29922;font-weight:600}
+#plan{font-size:16px;line-height:1.6}#plan big{display:block;font-size:32px;font-weight:800}
+</style>
+</head>
+<body>
+<h1>Ликвидность</h1>
+<div id="price">…</div>
+<div id="status" class="muted">Загрузка…</div>
+<select id="sym"><option value="BTC">BTC</option><option value="ETH">ETH</option><option value="SOL">SOL</option></select>
+<select id="step"><option value="50">Шаг $50</option><option value="100" selected>Шаг $100</option><option value="250">Шаг $250</option></select>
+<select id="tf" style="display:none"><option value="5m">Свинги 5м</option><option value="15m" selected>Свинги 15м</option><option value="1h">Свинги 1ч</option><option value="4h">Свинги 4ч</option></select>
+
+<button id="snd">🔔 Включить звук сигнала</button>
+<div id="alert" style="display:none"></div>
+<div id="plan" class="now">Жду свип</div>
+<canvas id="chart"></canvas>
+<div class="muted">Жёлтые линии: непробитые хаи и лои. В плане: белая вход, красная стоп, зелёная цель</div>
+
+<details><summary style="margin-top:16px">Настройки и подробности</summary>
+<h2>Риск и депозит</h2>
+<label>Депозит, $<input id="dep" type="number" inputmode="decimal" value="5000"></label>
+<label>Риск на сделку, %<input id="risk" type="number" inputmode="decimal" value="0.5"></label>
+<label>Цена стопа<input id="sl" type="number" inputmode="decimal" placeholder="например, за свипом"></label>
+<div id="calc" class="now">Впиши цену стопа</div>
+
+<h2>Крупные заявки в стакане</h2>
+<div id="asks"></div><div class="now" id="now">цена</div><div id="bids"></div>
+<div id="range" class="muted"></div>
+
+<h2>Где вероятно стоят стопы</h2>
+<div class="muted">Максимумы и минимумы, которые цена ещё не пробила (оценка)</div>
+<div id="swings"></div>
+
+</details>
+<script>
+const API='https://data-api.binance.vision/api/v3/';
+const $=id=>document.getElementById(id);
+const coin=()=>$('sym').value||'BTC';
+const STEPS={BTC:[50,100,250],ETH:[2,5,10],SOL:[0.1,0.25,0.5]};
+const fmt=n=>n.toLocaleString('ru-RU',{maximumFractionDigits:n<10000?2:0});
+const get=async u=>{const r=await fetch(API+u);if(!r.ok)throw new Error(r.status);return r.json()};
+
+function walls(levels,step,isAsk){
+  const m=new Map();
+  for(const [p,q] of levels){
+    const k=(isAsk?Math.ceil(p/step):Math.floor(p/step))*step;
+    m.set(k,(m.get(k)||0)+Number(q));
+  }
+  return [...m].sort((a,b)=>b[1]-a[1]).slice(0,6).sort((a,b)=>b[0]-a[0]);
+}
+function row(cls,price,right,width,now){
+  const d=(price/now-1)*100;
+  return `<div class="row ${cls}"><div class="bar" style="width:${width}%"></div><span>${fmt(price)} <small class="muted">${d>0?'+':''}${d.toFixed(2)}%</small></span><span>${right}</span></div>`;
+}
+function swings(k,count=3){
+  const H=k.map(c=>+c[2]),L=k.map(c=>+c[3]),hi=[],lo=[],n=3;
+  for(let i=n;i<k.length-n-1;i++){
+    const around=a=>a.slice(i-n,i+n+1);
+    if(H[i]===Math.max(...around(H)) && H.slice(i+1).every(x=>x<H[i])) hi.push(H[i]);
+    if(L[i]===Math.min(...around(L)) && L.slice(i+1).every(x=>x>L[i])) lo.push(L[i]);
+  }
+  return {hi:hi.sort((a,b)=>a-b).slice(0,count).reverse(),lo:lo.sort((a,b)=>b-a).slice(0,count)};
+}
+// свип: свеча проколола прежний непробитый свинг
+function sweep(k){
+  for(let j=k.length-1;j>=k.length-2;j--){
+    const s=swings(k.slice(0,j),99),h=+k[j][2],l=+k[j][3],c=+k[j][4],open=j===k.length-1;
+    const hi=s.hi.filter(p=>h>p),lo=s.lo.filter(p=>l<p);
+    if(hi.length){const p=Math.max(...hi);return{id:k[j][0]+'h',text:`Снят хай ${fmt(p)}: ${c<p?'возврат под уровень':'цена выше уровня'}${open?' (свеча не закрыта)':''}`}}
+    if(lo.length){const p=Math.min(...lo);return{id:k[j][0]+'l',text:`Снят лой ${fmt(p)}: ${c>p?'возврат над уровнем':'цена ниже уровня'}${open?' (свеча не закрыта)':''}`}}
+  }
+}
+// план: закрытая свеча сняла уровень тенью и вернулась, цель на противоположной ликвидности
+function plan(k){
+  for(let j=k.length-2;j>=k.length-4;j--){
+    const s=swings(k.slice(0,j),99),h=+k[j][2],l=+k[j][3],c=+k[j][4];
+    const up=s.hi.some(p=>h>p&&c<p),down=s.lo.some(p=>l<p&&c>p);
+    if(up===down)continue;
+    const long=down,entry=c,stop=long?l:h,all=swings(k,99);
+    const target=long?all.hi.filter(p=>p>entry).sort((a,b)=>a-b)[0]:all.lo.filter(p=>p<entry).sort((a,b)=>b-a)[0];
+    if(!target)continue;
+    // отменяем, если цена после свипа уже дошла до стопа или цели
+    if(k.slice(j+1).some(x=>long?(+x[3]<=stop||+x[2]>=target):(+x[2]>=stop||+x[3]<=target)))continue;
+    return{long,entry,stop,target,rr:Math.abs(target-entry)/Math.abs(entry-stop)};
+  }
+}
+// одно правило: свип на 15м + направление 1ч (EMA50) + не меньше 2R от текущей цены
+function verdict(t,h1,now){
+  if(!t)return{text:'Нет свипа на 15м'};
+  const v=h1.slice(0,-1).map(c=>+c[4]);
+  const ema=v.reduce((e,c)=>e+(c-e)*2/51,v[0]),up=v.at(-1)>ema;
+  if(t.long!==up)return{text:`Свип в ${t.long?'лонг':'шорт'}, но 1ч смотрит ${up?'вверх':'вниз'}`};
+  if(t.long?(now<=t.stop||now>=t.target):(now>=t.stop||now<=t.target))return{text:'Цена уже дошла до стопа или цели'};
+  const rr=Math.abs(t.target-now)/Math.abs(now-t.stop);
+  if(rr<2)return{text:`Поздно: риск/прибыль всего 1 : ${rr.toFixed(1)}`};
+  return{go:true,rr};
+}
+function chart(k,now,t){
+  const cv=$('chart'),r=window.devicePixelRatio||1,W=cv.clientWidth,H=cv.clientHeight;
+  cv.width=W*r;cv.height=H*r;
+  const x=cv.getContext('2d');x.scale(r,r);
+  const from=k.length-60,v=k.slice(from),s=swings(k);
+  const top=Math.max(...v.map(c=>+c[2])),bot=Math.min(...v.map(c=>+c[3])),pad=(top-bot)*.12;
+  const y=p=>(top+pad-p)/(top-bot+2*pad)*H,w=(W-52)/v.length;
+  v.forEach((c,i)=>{
+    const o=+c[1],cl=+c[4],col=cl>=o?'#3fb950':'#f85149',cx=i*w+w/2;
+    x.fillStyle=col;x.fillRect(cx-.5,y(+c[2]),1,y(+c[3])-y(+c[2]));
+    x.fillRect(i*w+1,y(Math.max(o,cl)),w-2,Math.max(1,Math.abs(y(o)-y(cl))));
+  });
+  x.font='11px system-ui';
+  const line=(p,col)=>{const py=y(p);if(py<0||py>H)return;x.fillStyle=col;x.fillRect(0,py,W-52,1);x.fillText(fmt(p),W-49,py+4)};
+  s.hi.concat(s.lo).forEach(p=>line(p,'#d29922'));
+  if(t){line(t.entry,'#ffffff');line(t.stop,'#f85149');line(t.target,'#3fb950')}
+  else line(now,'#e6e6e6');
+}
+let price=0,lastSweep=null,audio=null;
+function beep(){
+  if(!audio)return;
+  const o=audio.createOscillator();o.connect(audio.destination);o.frequency.value=880;o.start();o.stop(audio.currentTime+.4);
+  if(navigator.vibrate)navigator.vibrate([200,100,200]);
+}
+function calc(){
+  const dep=+$('dep').value,risk=+$('risk').value,sl=+$('sl').value;
+  if(!(dep>0&&risk>0&&sl>0&&price)){$('calc').textContent='Впиши цену стопа';return}
+  const dist=Math.abs(price-sl);
+  if(!dist){$('calc').textContent='Стоп равен цене';return}
+  const money=dep*risk/100,size=money/dist,lev=size*price/dep;
+  $('calc').innerHTML=`${sl<price?'Лонг':'Шорт'}: <b>${size.toFixed(4)} ${coin()}</b> ($${fmt(size*price)})<br>Плечо ${lev.toFixed(2)}x, риск $${money.toFixed(0)} без комиссий`
+    +(lev>5?`<br>⚠️ Выше 5x. Максимум ${(dep*5/price).toFixed(4)} ${coin()}`:'');
+}
+let busy=false;
+async function update(){
+  if(busy||document.hidden)return;
+  busy=true;
+  try{
+    const sym=coin(),step=+$('step').value||100;
+    const [book,k,h1]=await Promise.all([
+      get('depth?symbol='+sym+'USDT&limit=5000'),
+      get('klines?symbol='+sym+'USDT&limit=500&interval='+$('tf').value),
+      get('klines?symbol='+sym+'USDT&limit=500&interval=1h')
+    ]);
+    if(sym!==coin()){busy=false;return update()} // монету переключили во время загрузки
+    const now=(+book.bids[0][0]+ +book.asks[0][0])/2;
+    const a=walls(book.asks,step,true),b=walls(book.bids,step,false);
+    const max=Math.max(...a.map(x=>x[1]),...b.map(x=>x[1]));
+    const draw=(list,cls)=>list.map(([p,q])=>row(cls,p,q.toFixed(1)+' '+sym,q/max*100,now)).join('');
+    $('asks').innerHTML=draw(a,'ask');
+    $('bids').innerHTML=draw(b,'bid');
+    $('price').textContent='$'+fmt(now);
+    $('now').textContent='Цена сейчас: '+fmt(now);
+    $('range').textContent=`Видимый стакан: ${fmt(+book.bids.at(-1)[0])} – ${fmt(+book.asks.at(-1)[0])}`;
+    const s=swings(k);
+    $('swings').innerHTML=s.hi.map(p=>row('ask',p,'стопы шортов',0,now)).join('')
+      +`<div class="now">${fmt(now)}</div>`
+      +s.lo.map(p=>row('bid',p,'стопы лонгов',0,now)).join('');
+    price=now;
+    const t=plan(k);
+    const v=verdict(t,h1,now);
+    $('sl').value=v.go?t.stop.toFixed(2):'';
+    if(v.go){
+      const dep=+$('dep').value,money=dep*+$('risk').value/100;
+      const size=Math.min(money/Math.abs(now-t.stop),dep*5/now);
+      $('plan').innerHTML=`<big style="color:${t.long?'#3fb950':'#f85149'}">${t.long?'ЛОНГ':'ШОРТ'}</big>Вход ~${fmt(now)}<br>Стоп ${fmt(t.stop)}<br>Цель ${fmt(t.target)}<br>Объём ${size.toFixed(4)} ${sym} · 1 : ${v.rr.toFixed(1)}`;
+    }else $('plan').innerHTML=`<big>НЕ ВХОДИ</big>${v.text}`;
+    chart(k,now,v.go?t:null);calc();
+    if(v.go){const id=sym+t.stop;if(lastSweep!==id){lastSweep=id;beep()}}
+    $('status').textContent='Binance спот · обновлено '+new Date().toLocaleTimeString('ru-RU');
+  }catch(e){
+    $('plan').innerHTML='<big>НЕ ВХОДИ</big>Нет свежих данных';
+    $('status').textContent='⚠️ Нет связи с Binance, данные на экране могут быть старыми';
+  }
+  busy=false;
+}
+$('snd').onclick=()=>{audio=new AudioContext();$('snd').textContent='🔔 Сигнал включён';beep()};
+['dep','risk','sl'].forEach(i=>$(i).oninput=calc);
+$('sym').onchange=()=>{
+  STEPS[coin()].forEach((v,i)=>{const o=$('step').options[i];o.value=v;o.text='Шаг $'+v});
+  $('step').selectedIndex=1;price=0;$('sl').value='';
+  ['price','asks','bids','swings','plan','alert','range','now'].forEach(i=>$(i).textContent='…');
+  const c=$('chart');c.width=c.width;calc();update();
+};
+$('step').onchange=$('tf').onchange=update;
+document.addEventListener('visibilitychange',update);
+update();setInterval(update,5000);
+</script>
+</body>
+</html>
